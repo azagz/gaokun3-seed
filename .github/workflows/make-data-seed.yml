@@ -1,0 +1,186 @@
+name: Generate Gaokun3 iPadOS 17.7.11 Data Seed
+
+on:
+  workflow_dispatch:
+    inputs:
+      size_gib:
+        description: "APFS Data volume logical size in GiB (1 = RAM-safe <=2GiB sparse disk)"
+        required: false
+        default: "1"
+
+jobs:
+  make-seed:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Clone UniXNU at pinned Gaokun3 revision
+        run: |
+          git clone --filter=blob:none --no-checkout https://github.com/UniXNU/UniXNU.git unixnu
+          git -C unixnu checkout 8542980d02b4d2cc5c32ee3542de1760b2562aac
+          git -C unixnu submodule update --init --depth 1 drivers/DarwinBoot
+
+      - name: Fetch 21H461 OS DMG from Apple CDN (parallel HTTP range)
+        working-directory: unixnu
+        run: |
+          python3 - <<'PY'
+          import sys, tomllib
+          from pathlib import Path
+          from types import SimpleNamespace
+
+          sys.path.insert(0, "scripts")
+          from unixnu.ipsw import Ipsw
+
+          os_cfg = tomllib.loads(Path("profiles/os/ipados-17.7.11-21H461/profile.toml").read_text())
+          ctx = SimpleNamespace(board=os_cfg, out_root=Path("out"))
+          dmg = Ipsw(ctx, spec=os_cfg["ipsw"]["url"]).extract("OS")
+          print("Extracted verified OS DMG:", dmg, dmg.stat().st_size, "bytes")
+          PY
+          ls -lh out/ipsw/21H461/
+
+      - name: Create 1 GiB APFS Data seed (DBRDISK1) with Skip-Setup
+        working-directory: unixnu
+        env:
+          SIZE_GIB: ${{ inputs.size_gib }}
+        run: |
+          mkdir -p out/seed-export /tmp/os-mount
+          OS_DMG="$(ls out/ipsw/21H461/*.dmg | head -n 1)"
+          echo "Mounting $OS_DMG ..."
+          hdiutil attach -readonly -nobrowse -mountpoint /tmp/os-mount "$OS_DMG"
+
+          python3 - <<'PY'
+          import hashlib, json, os, plistlib, shutil, stat, subprocess, sys, tempfile
+          from pathlib import Path
+
+          sys.path.insert(0, str(Path("drivers/DarwinBoot/Test").resolve()))
+          import packed_ramdisk
+
+          os_mount = Path("/tmp/os-mount")
+          source = os_mount / "private/var"
+          assert (os_mount / "sbin/launchd").is_file() and source.is_dir(), "Not an IPSW OS volume"
+
+          size_gib = int(os.environ.get("SIZE_GIB", "1"))
+          out_dir = Path("out/seed-export")
+          out_seed = out_dir / "scratch-data.img"
+
+          def merge(mount, home, name, values):
+              path = mount / home / "Library/Preferences" / (name + ".plist")
+              path.parent.mkdir(parents=True, exist_ok=True)
+              content = plistlib.loads(path.read_bytes()) if path.is_file() else {}
+              content.update(values)
+              path.write_bytes(plistlib.dumps(content, fmt=plistlib.FMT_BINARY))
+              path.chmod(0o644)
+
+          with tempfile.TemporaryDirectory(prefix="gaokun3-data-") as td:
+              work = Path(td)
+              raw = work / "seed.cdr"
+              subprocess.run(
+                  ["hdiutil", "create", "-size", f"{size_gib}g", "-layout", "NONE",
+                   "-fs", "APFS", "-volname", "Data", "-type", "UDTO", str(raw)],
+                  check=True,
+              )
+              mount = work / "mount"
+              mount.mkdir()
+              attached = plistlib.loads(subprocess.check_output(
+                  ["hdiutil", "attach", "-nobrowse", "-owners", "off",
+                   "-mountpoint", str(mount), "-plist", str(raw)]
+              ))
+              device = attached["system-entities"][0]["dev-entry"]
+              vol_entry = next(
+                  e["dev-entry"] for e in attached["system-entities"]
+                  if e.get("mount-point") == str(mount)
+              )
+              vol_info = plistlib.loads(subprocess.check_output(
+                  ["diskutil", "info", "-plist", vol_entry]
+              ))
+              volume_uuid = vol_info["VolumeUUID"]
+              try:
+                  for current, dirs, files in os.walk(source, followlinks=False):
+                      dirs[:] = [n for n in dirs if n != "staged_system_apps"]
+                      dest = mount / Path(current).relative_to(source)
+                      dest.mkdir(exist_ok=True)
+                      dest.chmod(stat.S_IMODE(Path(current).stat().st_mode))
+                      for name in list(dirs) + files:
+                          src, dst = Path(current) / name, dest / name
+                          if src.is_symlink():
+                              dst.symlink_to(os.readlink(src))
+                              if name in dirs:
+                                  dirs.remove(name)
+                          elif src.is_file():
+                              shutil.copy2(src, dst)
+                  for name in (
+                      "keybags", "mobile/tmp", "tmp", "run",
+                      "containers/Bundle", "containers/Data/System",
+                      "containers/Shared/SystemGroup", "containers/Temp",
+                  ):
+                      (mount / name).mkdir(parents=True, exist_ok=True)
+                  (mount / "tmp").chmod(0o1777)
+
+                  # Skip Setup Assistant & disable unsupported framebuffer compression
+                  merge(mount, "mobile", "com.apple.purplebuddy", dict(
+                      SetupDone=True, SetupFinishedAllSteps=True,
+                      SetupVersion=11, daemonizeNeedsToRun=False,
+                  ))
+                  merge(mount, "mobile", "com.apple.purplebuddy.notbackedup", {
+                      k: False for k in (
+                          "ShouldRunDiagnosticsMiniBuddy", "ShouldRunHSA2MiniBuddy",
+                          "ShouldRunKeychainSyncMiniBuddy", "ShouldRunMesaMiniBuddy",
+                          "ShouldRunPaymentMiniBuddy", "ShouldRunStandardMiniBuddy",
+                          "SilentICDPUpgrade",
+                      )
+                  })
+                  merge(mount, "mobile", "com.apple.managedconfiguration.notbackedup", dict(
+                      LockdownActivationIndicatesCloudConfigurationAvailable=False,
+                  ))
+                  merge(mount, "mobile", "com.apple.springboard", dict(
+                      BKNoWatchdogs=True,
+                      FBLaunchWatchdogExceptions={"com.apple.purplebuddy": 100.0},
+                      MCForceShowCloudConfigurationUI=False,
+                  ))
+                  merge(mount, "mobile", "com.apple.migration", dict(
+                      LastSystemVersion="21H461",
+                      DMUserDataDisposition=dict(SyntheticDidUpgrade=False, buildVersion="21H461"),
+                  ))
+                  for home in ("root", "mobile"):
+                      for name in ("backboardd", ".GlobalPreferences"):
+                          merge(mount, home, name, dict(
+                              CAEnableDeepFramebuffer=False,
+                              CAEnableFramebufferCompression=False,
+                              CAEnableIOSurfaceCompression=False,
+                          ))
+              finally:
+                  subprocess.run(["hdiutil", "detach", device], check=True)
+
+              meta = packed_ramdisk.pack(raw, out_seed)
+              info = {
+                  "build": "21H461",
+                  "size_gib": size_gib,
+                  "volume_uuid": volume_uuid,
+                  "packed_bytes": out_seed.stat().st_size,
+                  "packed_sha256": hashlib.sha256(out_seed.read_bytes()).hexdigest(),
+                  **meta,
+              }
+              (out_dir / "seed-info.json").write_text(json.dumps(info, indent=2) + "\n")
+              print(json.dumps(info, indent=2))
+          PY
+
+          hdiutil detach /tmp/os-mount -force || true
+          {
+            echo "### Gaokun3 Data Seed Ready"
+            echo '```json'
+            cat out/seed-export/seed-info.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Data Seed Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gaokun3-data-seed
+          path: |
+            unixnu/out/seed-export/scratch-data.img
+            unixnu/out/seed-export/seed-info.json
+          retention-days: 7
