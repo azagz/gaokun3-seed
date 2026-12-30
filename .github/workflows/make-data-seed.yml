@@ -95,22 +95,22 @@ jobs:
                        "-fs", "APFS", "-volname", "Data", "-type", "UDTO", str(raw)],
                       check=True,
                   )
-                  mount = work / "mount"
+                  mount = (work / "mount").resolve()
                   mount.mkdir()
                   attached = plistlib.loads(subprocess.check_output(
                       ["hdiutil", "attach", "-nobrowse", "-owners", "off",
                        "-mountpoint", str(mount), "-plist", str(raw)]
                   ))
                   device = attached["system-entities"][0]["dev-entry"]
-                  vol_entry = next(
-                      e["dev-entry"] for e in attached["system-entities"]
-                      if e.get("mount-point") == str(mount)
-                  )
-                  vol_info = plistlib.loads(subprocess.check_output(
-                      ["diskutil", "info", "-plist", vol_entry]
-                  ))
-                  volume_uuid = vol_info["VolumeUUID"]
                   try:
+                      vol_entry = next(
+                          e["dev-entry"] for e in attached["system-entities"]
+                          if e.get("mount-point") and Path(e["mount-point"]).resolve() == mount
+                      )
+                      vol_info = plistlib.loads(subprocess.check_output(
+                          ["diskutil", "info", "-plist", vol_entry]
+                      ))
+                      volume_uuid = vol_info["VolumeUUID"]
                       for current, dirs, files in os.walk(source, followlinks=False):
                           dirs[:] = [n for n in dirs if n != "staged_system_apps"]
                           dest = mount / Path(current).relative_to(source)
